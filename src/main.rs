@@ -2,12 +2,11 @@ use chrono::Utc;
 use dialoguer::{theme::SimpleTheme, Input};
 use futures_lite::StreamExt;
 use iroh::{protocol::Router, Endpoint};
-use iroh_blobs::{store::Store as BlobStore, net_protocol::Blobs, ALPN as BLOBS_ALPN};
-use iroh_docs::{DocTicket, engine::LiveEvent, protocol::Docs, ALPN as DOCS_ALPN};
+use iroh_blobs::{api::Store, BlobsProtocol, ALPN as BLOBS_ALPN};
+use iroh_docs::{api::{Doc, protocol::{AddrInfoOptions, ShareMode}}, DocTicket, engine::LiveEvent, protocol::Docs, ALPN as DOCS_ALPN};
 use iroh_gossip::{net::Gossip, ALPN as GOSSIP_ALPN};
 use std::{sync::Arc, str::FromStr};
 use tracing_subscriber::{prelude::*, EnvFilter};
-use iroh_blobs::util::local_pool::LocalPool;
 
 // Set up logging for the application
 fn setup_logging() {
@@ -24,45 +23,41 @@ async fn main() -> Result<(), anyhow::Error> {
     println!("Poem Sharing P2P Node");
 
     // Create an iroh endpoint
-    let endpoint = Endpoint::builder().discovery_n0().bind().await?;
+    let endpoint = Endpoint::bind().await?;
 
     // Create an in-memory blob store
-    let blobs = Blobs::memory().build(&endpoint);
+    let store = iroh_blobs::store::mem::MemStore::default();
+    let blobs = Store::from(store);
 
-    // Turn on the "rpc" feature if you need to create blobs and tags clients
-    let blobs_client = blobs.client();
-    let tags_client = blobs_client.tags();
+    // Create the blobs protocol handler
+    let blobs_protocol = BlobsProtocol::new(&blobs, None);
 
-    // Create a router builder
-    let mut builder = Router::builder(endpoint.clone());
-
-    // Build the gossip protocol
-    let gossip = Gossip::builder().spawn(builder.endpoint().clone()).await?;
+    // Build the gossip protocol (no await)
+    let gossip = Gossip::builder().spawn(endpoint.clone());
 
     // Build the docs protocol
-    let docs = Docs::<BlobStore>::memory().spawn(&blobs, &gossip).await?;
+    let docs = Docs::memory().spawn(endpoint.clone(), blobs.clone(), gossip.clone()).await?;
 
-    // Setup router
-    let router = builder
-        .accept(BLOBS_ALPN, blobs.clone())
+    // Setup router (no await)
+    let _router = Router::builder(endpoint.clone())
+        .accept(BLOBS_ALPN, blobs_protocol)
         .accept(GOSSIP_ALPN, gossip.clone())
         .accept(DOCS_ALPN, docs.clone())
-        .spawn()
-        .await?;
+        .spawn();
 
     // Initialize the Iroh node
     let iroh = Iroh {
-        _local_pool: Arc::new(LocalPool::default()),
-        router,
         gossip: Arc::new(gossip),
-        blobs: blobs_client.clone(),
-        docs,
+        blobs: blobs.clone(),
+        docs: docs.clone(),
     };
 
-    println!("Author: {}", iroh.docs.list_authors().await?.fmt_short());
+    // Get or create default author
+    let default_author = iroh.docs.author_default().await?;
+    println!("Author: {}", default_author.fmt_short());
 
     // Start the menu loop for user interaction
-    tokio::spawn(menu_loop(iroh.clone())).await?;
+    menu_loop(iroh.clone()).await;
     Ok(())
 }
 
@@ -86,9 +81,13 @@ async fn menu_loop(node: Iroh) {
 // Handle creating a new document
 async fn handle_create(node: &Iroh) {
     // Create a new document
-    let temp_doc = node.docs.new_author().await.unwrap();
+    let poem_doc = node.docs.create().await.unwrap();
+
+    // Get the default author
+    let author = node.docs.author_default().await.unwrap();
+
     // Share the document and get a ticket
-    let ticket = temp_doc
+    let ticket = poem_doc
         .share(
             ShareMode::Write,
             AddrInfoOptions::RelayAndAddresses,
@@ -98,25 +97,25 @@ async fn handle_create(node: &Iroh) {
 
     println!("Share this ticket with peers: {}", ticket);
 
-    // Import the document for synchronization
-    let poem_doc = node.docs.import(ticket.clone()).await.unwrap();
+    // Store the ticket in the document
     poem_doc.set_bytes(
-        node.docs.list_authors().await.unwrap(),
+        author,
         "poem-ticket",
         ticket.to_string(),
     ).await.unwrap();
 
     // Start the poem loop for real-time updates
     tokio::spawn(poem_loop(poem_doc.clone(), node.clone()));
+
     loop {
         // Prompt user for poem input
-        let line = Input::with_theme(&SimpleTheme)
+        let line: String = Input::with_theme(&SimpleTheme)
             .with_prompt("Poem:")
             .interact_text()
             .unwrap();
         let timestamp = Utc::now().timestamp_micros().to_string();
         poem_doc.set_bytes(
-            node.docs.list_authors().await.unwrap(),
+            author,
             timestamp,
             line,
         ).await.unwrap();
@@ -138,7 +137,12 @@ async fn handle_join(node: &Iroh) {
 
     // Import the document using the ticket
     let poem_doc = node.docs.import(doc_ticket).await.unwrap();
+
+    // Get the default author
+    let author = node.docs.author_default().await.unwrap();
+
     tokio::spawn(poem_loop(poem_doc.clone(), node.clone()));
+
     loop {
         // Prompt user for poem input
         let line: String = Input::<String>::with_theme(&SimpleTheme)
@@ -147,7 +151,7 @@ async fn handle_join(node: &Iroh) {
             .unwrap();
         let timestamp = Utc::now().timestamp_micros().to_string();
         poem_doc.set_bytes(
-            node.docs.list_authors().await.unwrap(),
+            author,
             timestamp,
             line,
         ).await.unwrap();
@@ -155,12 +159,12 @@ async fn handle_join(node: &Iroh) {
 }
 
 // Loop to handle real-time updates to the poem document
-async fn poem_loop(poem_doc: Docs<BlobStore>, iroh: Iroh) {
+async fn poem_loop(poem_doc: Doc, iroh: Iroh) {
     let mut sub = poem_doc.subscribe().await.unwrap();
     let blobs = iroh.blobs.clone();
 
     while let Ok(Some(LiveEvent::InsertRemote { from, entry, .. })) = sub.try_next().await {
-        let mut message_content = blobs.read_to_bytes(entry.content_hash()).await;
+        let mut message_content = blobs.blobs().get_bytes(entry.content_hash()).await;
 
         // Retry up to 3 times if initial read fails
         for _ in 0..3 {
@@ -168,7 +172,7 @@ async fn poem_loop(poem_doc: Docs<BlobStore>, iroh: Iroh) {
                 break;
             }
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-            message_content = blobs.read_to_bytes(entry.content_hash()).await;
+            message_content = blobs.blobs().get_bytes(entry.content_hash()).await;
         }
 
         // Print message if we successfully got the content
@@ -185,9 +189,7 @@ async fn poem_loop(poem_doc: Docs<BlobStore>, iroh: Iroh) {
 // Struct to manage the Iroh node and its protocols
 #[derive(Clone, Debug)]
 pub(crate) struct Iroh {
-    _local_pool: Arc<LocalPool>,
-    router: Router,
     pub(crate) gossip: Arc<Gossip>,
-    pub(crate) blobs: BlobStore,
-    pub(crate) docs: Docs<BlobStore>,
+    pub(crate) blobs: Store,
+    pub(crate) docs: Docs,
 }

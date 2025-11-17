@@ -11,11 +11,11 @@ tokio = { version = "1.0", features = ["full"] }
 anyhow = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = "0.4"
-iroh = "0.32"
-iroh-blobs = { version = "0.32", features = ["net_protocol", "rpc"] }
-iroh-base = "0.32.0"
-iroh-docs = { version = "0.32.0", features = ["rpc"] }
-iroh-gossip = { version = "0.32", features = ["net"] }
+iroh = "0.95.1"
+iroh-blobs = { version = "0.97.0", features = ["rpc"] }
+iroh-base = "0.95.1"
+iroh-docs = "0.95.0"
+iroh-gossip = { version = "0.95.0", features = ["net"] }
 dialoguer = "0.9"
 futures-lite = "1.12"
 quic-rpc = "0.1"
