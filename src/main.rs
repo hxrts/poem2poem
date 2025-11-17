@@ -5,7 +5,7 @@ use iroh::{protocol::Router, Endpoint};
 use iroh_blobs::{api::Store, BlobsProtocol, ALPN as BLOBS_ALPN};
 use iroh_docs::{api::{Doc, protocol::{AddrInfoOptions, ShareMode}}, DocTicket, engine::LiveEvent, protocol::Docs, ALPN as DOCS_ALPN};
 use iroh_gossip::{net::Gossip, ALPN as GOSSIP_ALPN};
-use std::{sync::Arc, str::FromStr};
+use std::str::FromStr;
 use tracing_subscriber::{prelude::*, EnvFilter};
 
 // Set up logging for the application
@@ -47,7 +47,6 @@ async fn main() -> Result<(), anyhow::Error> {
 
     // Initialize the Iroh node
     let iroh = Iroh {
-        gossip: Arc::new(gossip),
         blobs: blobs.clone(),
         docs: docs.clone(),
     };
@@ -189,7 +188,6 @@ async fn poem_loop(poem_doc: Doc, iroh: Iroh) {
 // Struct to manage the Iroh node and its protocols
 #[derive(Clone, Debug)]
 pub(crate) struct Iroh {
-    pub(crate) gossip: Arc<Gossip>,
     pub(crate) blobs: Store,
     pub(crate) docs: Docs,
 }
